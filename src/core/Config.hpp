@@ -19,6 +19,13 @@ namespace Core {
         std::string host = "127.0.0.1";
         int port = 7890;
         std::string type = "socks5";
+        std::string username;
+        std::string password;
+
+        // 是否配置了认证凭据
+        bool HasAuth() const {
+            return !username.empty() && !password.empty();
+        }
     };
 
     struct FakeIPConfig {
@@ -735,6 +742,8 @@ namespace Core {
                     proxy.host = p.value("host", "127.0.0.1");
                     proxy.port = p.value("port", 7890);
                     proxy.type = p.value("type", "socks5");
+                    proxy.username = p.value("username", "");
+                    proxy.password = p.value("password", "");
                 }
 
                 // 配置校验：统一 proxy.type 大小写，并对关键字段做防御性修正，避免运行期异常
@@ -981,6 +990,7 @@ namespace Core {
 
                 Logger::Info("配置: proxy=" + proxy.host + ":" + std::to_string(proxy.port) +
                              " type=" + proxy.type +
+                             ", auth=" + std::string(proxy.HasAuth() ? ("yes (user=" + proxy.username + ")") : "no") +
                              ", fake_ip=" + std::string(fakeIp.enabled ? "true" : "false") +
                              ", child_injection=" + std::string(childInjection ? "true" : "false") +
                              ", child_injection_mode=" + childInjectionMode +

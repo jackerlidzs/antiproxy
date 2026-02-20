@@ -15,6 +15,8 @@ namespace Network {
     namespace Socks5 {
         constexpr uint8_t VERSION = 0x05;
         constexpr uint8_t AUTH_NONE = 0x00;
+        constexpr uint8_t AUTH_USERPASS = 0x02;   // RFC 1929 用户名/密码认证
+        constexpr uint8_t AUTH_NO_ACCEPTABLE = 0xFF;
         constexpr uint8_t CMD_CONNECT = 0x01;
         constexpr uint8_t CMD_UDP_ASSOCIATE = 0x03;
         constexpr uint8_t ATYP_IPV4 = 0x01;
@@ -60,17 +62,73 @@ namespace Network {
             return SocketIo::RecvExact(sock, buf, len, timeoutMs);
         }
 
+        // RFC 1929: 用户名/密码子协商
+        // +----+------+----------+------+----------+
+        // |VER | ULEN |  UNAME   | PLEN |  PASSWD  |
+        // +----+------+----------+------+----------+
+        // | 1  |  1   | 1 to 255 |  1   | 1 to 255 |
+        // +----+------+----------+------+----------+
+        // 响应: +----+--------+
+        //       |VER | STATUS |  (STATUS=0x00 表示成功)
+        //       +----+--------+
+        static bool PerformUserPassAuth(SOCKET sock, const std::string& username, const std::string& password,
+                                         int sendTimeout, int recvTimeout) {
+            if (username.empty() || username.size() > 255 || password.size() > 255) {
+                Core::Logger::Error("SOCKS5: 用户名/密码长度无效, user_len=" + std::to_string(username.size()) +
+                                    ", pass_len=" + std::to_string(password.size()));
+                return false;
+            }
+
+            std::vector<uint8_t> authReq;
+            authReq.reserve(3 + username.size() + password.size());
+            authReq.push_back(0x01); // sub-negotiation version
+            authReq.push_back(static_cast<uint8_t>(username.size()));
+            authReq.insert(authReq.end(), username.begin(), username.end());
+            authReq.push_back(static_cast<uint8_t>(password.size()));
+            authReq.insert(authReq.end(), password.begin(), password.end());
+
+            if (Core::Logger::IsEnabled(Core::LogLevel::Debug)) {
+                Core::Logger::Debug("SOCKS5: 发送用户名/密码认证, user=" + username +
+                                    ", payload_len=" + std::to_string(authReq.size()));
+            }
+
+            if (!SocketIo::SendAll(sock, (const char*)authReq.data(), (int)authReq.size(), sendTimeout)) {
+                int err = WSAGetLastError();
+                Core::Logger::Error("SOCKS5: 发送用户名/密码认证失败, WSA错误码=" + std::to_string(err));
+                return false;
+            }
+
+            uint8_t authResp[2] = {};
+            if (!SocketIo::RecvExact(sock, authResp, 2, recvTimeout)) {
+                int err = WSAGetLastError();
+                Core::Logger::Error("SOCKS5: 读取用户名/密码认证响应失败, WSA错误码=" + std::to_string(err));
+                return false;
+            }
+
+            if (authResp[1] != 0x00) {
+                Core::Logger::Error("SOCKS5: 用户名/密码认证被拒绝, VER=" + std::to_string(authResp[0]) +
+                                    ", STATUS=" + std::to_string(authResp[1]) +
+                                    " (请检查 proxy.username 和 proxy.password 是否正确)");
+                return false;
+            }
+
+            Core::Logger::Info("SOCKS5: 用户名/密码认证成功, user=" + username);
+            return true;
+        }
+
     public:
-        // Execute SOCKS5 Handshake (No Auth)
+        // Execute SOCKS5 Handshake (supports No Auth and Username/Password Auth)
         // Returns true if tunnel is established
         static bool Handshake(SOCKET sock, const std::string& targetHost, uint16_t targetPort) {
             auto& config = Core::Config::Instance();
             int recvTimeout = config.timeout.recv_ms;
             int sendTimeout = config.timeout.send_ms;
+            const bool hasAuth = config.proxy.HasAuth();
 
             if (Core::Logger::IsEnabled(Core::LogLevel::Debug)) {
                 Core::Logger::Debug("SOCKS5: 开始握手, sock=" + std::to_string((unsigned long long)sock) +
-                                    ", 目标=" + targetHost + ":" + std::to_string(targetPort));
+                                    ", 目标=" + targetHost + ":" + std::to_string(targetPort) +
+                                    ", auth=" + std::string(hasAuth ? "yes" : "no"));
             }
 
             // 1. Auth Method Negotiation
@@ -79,12 +137,19 @@ namespace Network {
             // +----+----------+----------+
             // | 1  |    1     | 1 to 255 |
             // +----+----------+----------+
-            uint8_t authRequest[3] = { Socks5::VERSION, 0x01, Socks5::AUTH_NONE };
+            std::vector<uint8_t> authRequest;
+            if (hasAuth) {
+                // 提供两种认证方式：无认证 + 用户名/密码
+                authRequest = { Socks5::VERSION, 0x02, Socks5::AUTH_NONE, Socks5::AUTH_USERPASS };
+            } else {
+                authRequest = { Socks5::VERSION, 0x01, Socks5::AUTH_NONE };
+            }
             if (Core::Logger::IsEnabled(Core::LogLevel::Debug)) {
                 Core::Logger::Debug("SOCKS5: [1/3] 发送认证协商, sock=" + std::to_string((unsigned long long)sock) +
-                                    ", bytes=" + HexDump(authRequest, 3, 16));
+                                    ", methods=" + std::to_string(hasAuth ? 2 : 1) +
+                                    ", bytes=" + HexDump(authRequest.data(), authRequest.size(), 16));
             }
-            if (!SocketIo::SendAll(sock, (const char*)authRequest, 3, sendTimeout)) {
+            if (!SocketIo::SendAll(sock, (const char*)authRequest.data(), (int)authRequest.size(), sendTimeout)) {
                 int err = WSAGetLastError();
                 Core::Logger::Error("SOCKS5: [1/3] 发送认证协商失败, sock=" + std::to_string((unsigned long long)sock) +
                                     ", WSA错误码=" + std::to_string(err));
@@ -105,9 +170,33 @@ namespace Network {
                                     ", bytes=" + HexDump(authResponse, 2, 16));
             }
             
-            if (authResponse[0] != Socks5::VERSION || authResponse[1] != Socks5::AUTH_NONE) {
+            if (authResponse[0] != Socks5::VERSION) {
+                Core::Logger::Error("SOCKS5: [1/3] 协议版本不匹配, sock=" + std::to_string((unsigned long long)sock) +
+                                    ", 版本=" + std::to_string(authResponse[0]));
+                return false;
+            }
+
+            if (authResponse[1] == Socks5::AUTH_USERPASS) {
+                // 服务器要求用户名/密码认证
+                if (!hasAuth) {
+                    Core::Logger::Error("SOCKS5: [1/3] 服务器要求用户名/密码认证，但未配置凭据。请在 config.json 的 proxy 中添加 username 和 password");
+                    return false;
+                }
+                if (!PerformUserPassAuth(sock, config.proxy.username, config.proxy.password, sendTimeout, recvTimeout)) {
+                    return false;
+                }
+            } else if (authResponse[1] == Socks5::AUTH_NONE) {
+                // 无需认证，继续
+                if (Core::Logger::IsEnabled(Core::LogLevel::Debug)) {
+                    Core::Logger::Debug("SOCKS5: [1/3] 服务器选择无认证方式");
+                }
+            } else if (authResponse[1] == Socks5::AUTH_NO_ACCEPTABLE) {
+                Core::Logger::Error("SOCKS5: [1/3] 服务器拒绝所有认证方式(0xFF), sock=" + std::to_string((unsigned long long)sock) +
+                                    (hasAuth ? " (已提供用户名/密码但仍被拒绝)" : " (可能需要配置 proxy.username 和 proxy.password)"));
+                return false;
+            } else {
                 Core::Logger::Error("SOCKS5: [1/3] 不支持的认证方式, sock=" + std::to_string((unsigned long long)sock) +
-                                    ", 版本=" + std::to_string(authResponse[0]) + ", 方法=" + std::to_string(authResponse[1]) +
+                                    ", 方法=" + std::to_string(authResponse[1]) +
                                     ", bytes=" + HexDump(authResponse, 2, 16));
                 return false;
             }

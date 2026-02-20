@@ -95,10 +95,18 @@ namespace Network {
             return false;
         }
 
-        // 协商 AUTH_NONE
-        inline bool NegotiateNoAuth(SOCKET tcpSock, int sendTimeoutMs, int recvTimeoutMs) {
-            uint8_t authRequest[3] = { Socks5::VERSION, 0x01, Socks5::AUTH_NONE };
-            if (!SocketIo::SendAll(tcpSock, (const char*)authRequest, 3, sendTimeoutMs)) {
+        // 协商认证方式（支持无认证 + 用户名/密码）
+        inline bool NegotiateAuth(SOCKET tcpSock, int sendTimeoutMs, int recvTimeoutMs) {
+            auto& config = Core::Config::Instance();
+            const bool hasAuth = config.proxy.HasAuth();
+
+            std::vector<uint8_t> authRequest;
+            if (hasAuth) {
+                authRequest = { Socks5::VERSION, 0x02, Socks5::AUTH_NONE, Socks5::AUTH_USERPASS };
+            } else {
+                authRequest = { Socks5::VERSION, 0x01, Socks5::AUTH_NONE };
+            }
+            if (!SocketIo::SendAll(tcpSock, (const char*)authRequest.data(), (int)authRequest.size(), sendTimeoutMs)) {
                 int err = WSAGetLastError();
                 Core::Logger::Error("SOCKS5 UDP: 发送认证协商失败, sock=" + std::to_string((unsigned long long)tcpSock) +
                                     ", WSA错误码=" + std::to_string(err));
@@ -111,9 +119,53 @@ namespace Network {
                                     ", WSA错误码=" + std::to_string(err));
                 return false;
             }
-            if (authResp[0] != Socks5::VERSION || authResp[1] != Socks5::AUTH_NONE) {
-                Core::Logger::Error("SOCKS5 UDP: 认证协商失败, sock=" + std::to_string((unsigned long long)tcpSock) +
+            if (authResp[0] != Socks5::VERSION) {
+                Core::Logger::Error("SOCKS5 UDP: 认证版本不匹配, sock=" + std::to_string((unsigned long long)tcpSock) +
                                     ", VER=" + std::to_string(authResp[0]) +
+                                    ", bytes=" + HexDump(authResp, 2, 16));
+                return false;
+            }
+
+            if (authResp[1] == Socks5::AUTH_USERPASS) {
+                if (!hasAuth) {
+                    Core::Logger::Error("SOCKS5 UDP: 服务器要求用户名/密码认证，但未配置凭据");
+                    return false;
+                }
+                // RFC 1929 sub-negotiation
+                const auto& user = config.proxy.username;
+                const auto& pass = config.proxy.password;
+                if (user.empty() || user.size() > 255 || pass.size() > 255) {
+                    Core::Logger::Error("SOCKS5 UDP: 用户名/密码长度无效");
+                    return false;
+                }
+                std::vector<uint8_t> authReq;
+                authReq.reserve(3 + user.size() + pass.size());
+                authReq.push_back(0x01);
+                authReq.push_back(static_cast<uint8_t>(user.size()));
+                authReq.insert(authReq.end(), user.begin(), user.end());
+                authReq.push_back(static_cast<uint8_t>(pass.size()));
+                authReq.insert(authReq.end(), pass.begin(), pass.end());
+
+                if (!SocketIo::SendAll(tcpSock, (const char*)authReq.data(), (int)authReq.size(), sendTimeoutMs)) {
+                    int err = WSAGetLastError();
+                    Core::Logger::Error("SOCKS5 UDP: 发送认证凭据失败, WSA错误码=" + std::to_string(err));
+                    return false;
+                }
+                uint8_t subResp[2] = {};
+                if (!SocketIo::RecvExact(tcpSock, subResp, 2, recvTimeoutMs)) {
+                    int err = WSAGetLastError();
+                    Core::Logger::Error("SOCKS5 UDP: 读取认证结果失败, WSA错误码=" + std::to_string(err));
+                    return false;
+                }
+                if (subResp[1] != 0x00) {
+                    Core::Logger::Error("SOCKS5 UDP: 认证被拒绝, STATUS=" + std::to_string(subResp[1]));
+                    return false;
+                }
+                Core::Logger::Info("SOCKS5 UDP: 用户名/密码认证成功");
+            } else if (authResp[1] == Socks5::AUTH_NONE) {
+                // 无需认证
+            } else {
+                Core::Logger::Error("SOCKS5 UDP: 认证协商失败, sock=" + std::to_string((unsigned long long)tcpSock) +
                                     ", METHOD=" + std::to_string(authResp[1]) +
                                     ", bytes=" + HexDump(authResp, 2, 16));
                 return false;
@@ -143,7 +195,7 @@ namespace Network {
                 Core::Logger::Debug("SOCKS5 UDP: 开始 UDP Associate, sock=" + std::to_string((unsigned long long)tcpSock));
             }
 
-            if (!NegotiateNoAuth(tcpSock, sendTimeout, recvTimeout)) {
+            if (!NegotiateAuth(tcpSock, sendTimeout, recvTimeout)) {
                 return false;
             }
 

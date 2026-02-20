@@ -33,8 +33,10 @@ namespace Network {
                                     ", 目标=" + targetHost + ":" + std::to_string(targetPort));
             }
 
+            auto& config = Core::Config::Instance();
+
             // 构造 CONNECT 请求
-            // 格式: CONNECT host:port HTTP/1.1\r\nHost: host:port\r\n\r\n
+            // 格式: CONNECT host:port HTTP/1.1\r\nHost: host:port\r\n[Proxy-Authorization: ...]\r\n\r\n
             std::string hostForHeader = targetHost;
             in6_addr addr6{};
             if (inet_pton(AF_INET6, targetHost.c_str(), &addr6) == 1) {
@@ -44,6 +46,12 @@ namespace Network {
             std::ostringstream request;
             request << "CONNECT " << hostForHeader << ":" << targetPort << " HTTP/1.1\r\n";
             request << "Host: " << hostForHeader << ":" << targetPort << "\r\n";
+            // 添加 Proxy-Authorization 头（如果配置了凭据）
+            if (config.proxy.HasAuth()) {
+                std::string credentials = config.proxy.username + ":" + config.proxy.password;
+                std::string encoded = Base64Encode(credentials);
+                request << "Proxy-Authorization: Basic " << encoded << "\r\n";
+            }
             request << "\r\n";
             
             std::string requestStr = request.str();
@@ -115,6 +123,32 @@ namespace Network {
         }
         
     private:
+        // Base64 编码器（用于 Proxy-Authorization 头）
+        static std::string Base64Encode(const std::string& input) {
+            static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string result;
+            result.reserve(((input.size() + 2) / 3) * 4);
+            size_t i = 0;
+            const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+            const size_t len = input.size();
+            for (; i + 2 < len; i += 3) {
+                uint32_t n = (uint32_t(data[i]) << 16) | (uint32_t(data[i+1]) << 8) | data[i+2];
+                result.push_back(kTable[(n >> 18) & 0x3F]);
+                result.push_back(kTable[(n >> 12) & 0x3F]);
+                result.push_back(kTable[(n >> 6) & 0x3F]);
+                result.push_back(kTable[n & 0x3F]);
+            }
+            if (i < len) {
+                uint32_t n = uint32_t(data[i]) << 16;
+                if (i + 1 < len) n |= uint32_t(data[i+1]) << 8;
+                result.push_back(kTable[(n >> 18) & 0x3F]);
+                result.push_back(kTable[(n >> 12) & 0x3F]);
+                result.push_back((i + 1 < len) ? kTable[(n >> 6) & 0x3F] : '=');
+                result.push_back('=');
+            }
+            return result;
+        }
+
         // 失败时输出少量字节摘要（避免刷屏/泄露敏感信息）
         static std::string HexDump(const uint8_t* data, size_t len, size_t maxBytes) {
             if (!data || len == 0 || maxBytes == 0) return "";

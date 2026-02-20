@@ -257,6 +257,8 @@ $configJson = @{
         host = "127.0.0.1"
         port = 7890
         type = "socks5"
+        username = ""
+        password = ""
     }
     fake_ip = @{
         enabled = $true
@@ -326,7 +328,9 @@ Antigravity-Proxy 是一个基于 MinHook 的 Windows DLL 代理注入工具。
     "proxy": {
         "host": "127.0.0.1",       // 代理服务器地址
         "port": 7890,              // 代理服务器端口
-        "type": "socks5"           // 代理类型: socks5 或 http
+        "type": "socks5",          // 代理类型: socks5 或 http
+        "username": "",            // 代理认证用户名 (留空=不认证)
+        "password": ""             // 代理认证密码
     },
     "log_level": "info",           // 日志等级: debug/info/warn/error (默认 info)
     "fake_ip": {
@@ -391,6 +395,8 @@ Test-NetConnection -ComputerName 127.0.0.1 -Port 7890
 | proxy.host | 代理服务器地址 | 127.0.0.1 |
 | proxy.port | 代理服务器端口 | 7890 |
 | proxy.type | 代理类型 (socks5/http) | socks5 |
+| proxy.username | 代理认证用户名 (留空=不认证) | "" |
+| proxy.password | 代理认证密码 | "" |
 | fake_ip.enabled | 是否启用 FakeIP 系统 | true |
 | fake_ip.cidr | 虚拟 IP 地址范围 | 198.18.0.0/15 |
 | timeout.connect | 连接超时 (毫秒) | 5000 |
